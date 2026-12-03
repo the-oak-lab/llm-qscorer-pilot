@@ -21,7 +21,10 @@ flaws does not depend on the model that scores the questions; only the score at 
 (half the calls for Gemini, a mean probability of 0.7 for Jev). An item is a flaw when at
 least `flaw_share` of Gemini's claims about it say so (`claimed_good_share` from
 `scripts/run_direction.py` at most 1 - `flaw_share`) and those claims come from at least
-`flaw_min_batches` discovery batches. The flaws come from Gemini's claims, not from the coefficients, and the
+`flaw_min_batches` discovery batches. That is the `strict` list, stored in the model. When the model is applied, two longer
+lists can be used instead, both read from the claims stored in the feature table: `majority`, the items most of whose claims
+say they harm (`claimed_good_share` below 0.5), and `all`, the items with at least one claim that they harm (`bad_batches` above 0).
+The flaws come from Gemini's claims, not from the coefficients, and the
 two often disagree: a longer correct option is a flaw by Gemini's claims and predicts a steeper
 slope. The model also carries a feature table: each item's coefficient and direction, how stable
 the sign is over bootstrap refits, its prevalence in the training questions, the direction
@@ -163,18 +166,40 @@ def label_cutoff(model: dict, pred: np.ndarray, cutoff: str = "fixed") -> float:
     raise ValueError(f"unknown cutoff {cutoff!r}: fixed or relative")
 
 
-def apply(model: dict, scores: pd.DataFrame, present: float | None = None, cutoff: str = "fixed") -> pd.DataFrame:
-    """For each row of `scores`: the predicted slope, the label (`cutoff` fixed or relative, see `label_cutoff`), and the flaws scored at
-    least `present` ("; "-separated, id and name; default the model's `flaw_present`: 0.5 for Gemini, 0.7 for Jev)."""
+FLAW_RULES = ("strict", "majority", "all")
+
+
+def flaw_ids(model: dict, rule: str = "strict") -> list[str]:
+    """The items that count as flaws under `rule`, in checklist order: `strict`, the list fitted with the model (at least
+    `flaw_share` of Gemini's claims say the item harms, from at least `flaw_min_batches` batches); `majority`, more than half of
+    the claims say it harms; `all`, at least one claim says it harms."""
+    if rule == "strict":
+        return model.get("flaws", [])
+    if rule not in FLAW_RULES:
+        raise ValueError(f"unknown flaw rule {rule!r}: {', '.join(FLAW_RULES)}")
+    claims = {f["id"]: f for f in model["features"]}
+    keep = []
+    for it in model["items"]:
+        f = claims.get(it["id"], {})
+        good, batches = f.get("claimed_good_share"), f.get("bad_batches") or 0
+        if (rule == "majority" and good is not None and good < 0.5) or (rule == "all" and batches > 0):
+            keep.append(it["id"])
+    return keep
+
+
+def apply(model: dict, scores: pd.DataFrame, present: float | None = None, cutoff: str = "fixed", flaws: str = "strict") -> pd.DataFrame:
+    """For each row of `scores`: the predicted slope, the label (`cutoff` fixed or relative, see `label_cutoff`), and the flaws (`flaws`
+    strict, majority or all, see `flaw_ids`) scored at least `present` ("; "-separated, id and name; default the model's
+    `flaw_present`: 0.5 for Gemini, 0.7 for Jev)."""
     present = model.get("params", {}).get("flaw_present", 0.5) if present is None else present
     item_ids = [it["id"] for it in model["items"]]
     X = scores[item_ids].to_numpy(float)
     pred = model["intercept"] + X @ np.array([model["coefficients"][i] for i in item_ids])
     cut = label_cutoff(model, pred, cutoff)
     names = {it["id"]: it["name"] for it in model["items"]}
-    flaws = model.get("flaws", [])
+    ids = flaw_ids(model, flaws)
     s = scores.reset_index(drop=True)
-    found = ["; ".join(f"{i} {names[i]}" for i in flaws if row[i] >= present) for _, row in s.iterrows()]
+    found = ["; ".join(f"{i} {names[i]}" for i in ids if row[i] >= present) for _, row in s.iterrows()]
     return pd.DataFrame({"id": s.id.to_numpy(), "predicted_slope": pred,
                          "label": np.where(pred < cut, "low improvement expected", "improvement expected"), "flaws": found})
 

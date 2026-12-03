@@ -1,7 +1,7 @@
 """Predict learning for new questions: score them against the checklist with Gemini or Jev, apply that model's fitted regression, list their flaws.
 
 Run:  uv run python scripts/predict_questions.py --questions my-questions.jsonl --out my-predictions
-          [--backend gemini|jev] [--api openrouter|direct] [--model FILE] [--cutoff fixed|relative] [--samples N] [--concurrency 16]
+          [--backend gemini|jev] [--api openrouter|direct] [--model FILE] [--cutoff fixed|relative] [--flaws strict|majority|all] [--samples N] [--concurrency 16]
           [--context "..."] [--model-id ID] [--base-url URL]
 In:   a JSONL file, one question per line, in the project's format:
       {"id": "q1", "question": {"stem": "...", "choices": [{"label": "a", "text": "..."}, ...]}, "answerKey": "b", "feedback-text": "..."}
@@ -10,8 +10,9 @@ In:   a JSONL file, one question per line, in the project's format:
       the same. --api picks how the model is reached: openrouter (the default, OPENROUTER_API_KEY) or direct (GEMINI_API_KEY for Gemini,
       TYPESAFE_API_KEY for Jev). Gemini is called once per question by default; Jev three times, averaged, as its model was fitted.
 Out:  <out>/predictions.csv: id, predicted_slope (logits per log-attempt, the pooled scale of the training data), label ("improvement
-      expected", or "low improvement expected" below the cutoff), flaws (the checklist items present that Gemini consistently claimed
-      harm improvement; present means half the calls for Gemini, a mean probability of at least 0.7 for Jev). The cutoff is the 25th
+      expected", or "low improvement expected" below the cutoff), flaws (the checklist items present that Gemini claimed
+      harm improvement: --flaws strict, the default, at least 90% of its claims from at least 10 batches; majority, more than half of its
+      claims; all, at least one claim; present means half the calls for Gemini, a mean probability of at least 0.7 for Jev). The cutoff is the 25th
       percentile of the training predictions (--cutoff fixed, the default) or of this batch's predictions (--cutoff relative: the bottom
       quarter of the questions in the file; at least 4 questions, and 20 or more for a stable cutoff; adding questions to the file can
       change earlier labels). <out>/scores.csv (the checklist scores), <out>/scores-by-call.csv, <out>/responses.jsonl (raw, resumable),
@@ -28,7 +29,7 @@ from qscorer.data import load_questions
 from qscorer.jev import model_id as jev_model_id
 from qscorer.jev import run_jev
 from qscorer.llm import ROOT
-from qscorer.predict import apply, label_cutoff
+from qscorer.predict import FLAW_RULES, apply, flaw_ids, label_cutoff
 from qscorer.presence import run_presence
 
 MODELS = {"gemini": ROOT / "models" / "spacing-exp4" / "model.json", "jev": ROOT / "models" / "spacing-exp4-jev" / "model.json"}
@@ -44,6 +45,9 @@ def main():
     ap.add_argument("--model", default=None, help="the fitted predictor (default: the one shipped for --backend)")
     ap.add_argument("--cutoff", choices=["fixed", "relative"], default="fixed",
                     help="fixed: below the training predictions' 25th percentile; relative: the bottom quarter of the questions in this file")
+    ap.add_argument("--flaws", choices=FLAW_RULES, default="strict",
+                    help="which features count as flaws: strict (at least 90%% of Gemini's claims say it harms, from at least 10 batches; 11), "
+                         "majority (more than half of its claims; 17) or all (at least one claim; 38)")
     ap.add_argument("--samples", type=int, default=None,
                     help="calls per question, averaged (default: 1 for gemini, where the score is the share saying present; for jev the 3 its model was fitted with)")
     ap.add_argument("--concurrency", type=int, default=16)
@@ -78,17 +82,18 @@ def main():
         result = run_presence(questions, list(questions), model["items"], context, scoring["system"], params, out)
     result.samples.to_csv(out / "scores-by-call.csv", index=False)
     result.scores.to_csv(out / "scores.csv", index=False)
-    predictions = apply(model, result.scores, cutoff=args.cutoff)
+    predictions = apply(model, result.scores, cutoff=args.cutoff, flaws=args.flaws)
     predictions.to_csv(out / "predictions.csv", index=False)
     cut = label_cutoff(model, predictions.predicted_slope.to_numpy(), args.cutoff)
     with open(out / "summary.json", "w") as f:
         json.dump(result.summary | {"engine": args.backend, "model": str(model_file), "trained_on": model["dataset"],
+                  "flaws": {"rule": args.flaws, "items": flaw_ids(model, args.flaws)},
                   "flaw_present": model.get("params", {}).get("flaw_present", 0.5), "cutoff": {"mode": args.cutoff, "value": cut,
                   "quantile": model.get("params", {}).get("label_quantile", 0.25), "questions": len(predictions)}}, f, indent=2)
     s = result.summary
     low = (predictions.label == "low improvement expected").sum()
     print(f"{len(predictions)} of {len(questions)} questions predicted with {args.backend} ({s['answered']} of {s['calls']} calls answered); "
-          f"{low} low improvement expected (cutoff {args.cutoff}, {cut:.3f}); {(predictions.flaws != '').sum()} with flaws")
+          f"{low} low improvement expected (cutoff {args.cutoff}, {cut:.3f}); {(predictions.flaws != '').sum()} with flaws (--flaws {args.flaws}, {len(flaw_ids(model, args.flaws))} features)")
     pd.set_option("display.width", 200); pd.set_option("display.max_colwidth", 100)
     print(predictions.round(3).head(20).to_string(index=False))
     print(f"  wrote {out}/predictions.csv")

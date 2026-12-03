@@ -4,9 +4,9 @@ Predicts how much students will improve on a multiple-choice question with pract
 
 - **a predicted slope**: how much accuracy is expected to rise with practice;
 - **a label**: `improvement expected` or `low improvement expected`, from a cutoff on the predicted slope;
-- **a list of flaws**: features of the question that Gemini consistently judged harmful to improvement.
+- **a list of flaws**: features of the question that Gemini judged harmful to improvement.
 
-A model scores each question against a checklist of 45 observable features of the stem, the answer options and the feedback. The model is Gemini (the default) or TypeSafe's Jev (see [Choosing Gemini or Jev](#choosing-gemini-or-jev)). A regression fitted on classroom practice data turns the 45 scores into the predicted slope. Each model has its own regression, fitted on its own scores. The flaws are the checklist features present in the question that are on a fixed list of 11, the same list for both models (see [Flaws](#flaws)).
+A model scores each question against a checklist of 45 observable features of the stem, the answer options and the feedback. The model is Gemini (the default) or TypeSafe's Jev (see [Choosing Gemini or Jev](#choosing-gemini-or-jev)). A regression fitted on classroom practice data turns the 45 scores into the predicted slope. Each model has its own regression, fitted on its own scores. The flaws are the checklist features present in the question that are on a list of flaws: 11 features by default, or a longer list of 17 or 38 with `--flaws`; the lists are the same for both models (see [Flaws](#flaws)).
 
 ## Set up
 
@@ -63,6 +63,14 @@ Score them with Jev instead, through TypeSafe's API:
 python scripts/predict_questions.py --backend jev --api direct --questions my-questions.jsonl --out my-predictions-jev
 ```
 
+List more flaws, from the longer list of 17:
+
+```
+python scripts/predict_questions.py --questions my-questions.jsonl --out my-predictions --flaws majority
+```
+
+To switch the flaw list for questions already scored, run the same command with the same `--out` and another `--flaws`. The saved calls are reused, so it makes no new calls and costs nothing.
+
 Score a batch and label the bottom quarter of the batch as low:
 
 ```
@@ -81,6 +89,7 @@ Gemini is called once per question by default. Jev is called three times per que
 | `--api` | `openrouter` (the default, needs `OPENROUTER_API_KEY`) or `direct`: the model's own API, Google's (needs `GEMINI_API_KEY`) or TypeSafe's (needs `TYPESAFE_API_KEY`). Use `direct` for Jev: Jev through OpenRouter has not been tested yet. |
 | `--model` | the fitted predictor; by default the one that ships for the backend, `models/spacing-exp4/model.json` for Gemini and `models/spacing-exp4-jev/model.json` for Jev. A predictor fitted on one model's scores is refused with the other model. |
 | `--cutoff` | `fixed` (the default) or `relative`; how the label is decided |
+| `--flaws` | `strict` (the default, 11 features), `majority` (17) or `all` (38): which features count as flaws (see [Flaws](#flaws)). It changes only the `flaws` column, not the slope or the label. |
 | `--samples` | calls per question, averaged; by default 1 for Gemini and 3 for Jev. With Gemini at 2, each question is scored twice and the scores averaged, which costs twice as much. |
 | `--context` | the sentence that tells the model how the questions are used; the default describes science classes with a pretest and practice sessions spread over several weeks, with feedback after each answer |
 | `--concurrency` | calls run at the same time (default 16) |
@@ -105,7 +114,7 @@ mcq-36475,0.302,improvement expected,f18 Correct-Option Length and Elaboration A
 mcq-36539,0.209,improvement expected,f05 Numerical and Structural Cueing Artifacts
 ```
 
-The folder also holds `summary.json` (the model used, the number of calls, tokens, and the cutoff used), `scores.csv` (each question's score on all 45 checklist features: the share of calls that found it present with Gemini, the mean of the calls' probabilities that it is present with Jev), `scores-by-call.csv`, and `responses.jsonl` (the raw calls, which let a rerun continue).
+The folder also holds `summary.json` (the model used, the number of calls, tokens, the cutoff used, and the flaw list used), `scores.csv` (each question's score on all 45 checklist features: the share of calls that found it present with Gemini, the mean of the calls' probabilities that it is present with Jev), `scores-by-call.csv`, and `responses.jsonl` (the raw calls, which let a rerun continue).
 
 ### Choosing the cutoff
 
@@ -116,7 +125,7 @@ The folder also holds `summary.json` (the model used, the number of calls, token
 
 ### Flaws
 
-A flaw is a checklist feature that Gemini consistently judged harmful to improvement. When the checklist was built, Gemini compared questions on which students improved more and less, and proposed features in separate calls for what helps and what hurts. A feature counts as a flaw when at least 90% of Gemini's claims about it said it hurts, and those claims came from at least 10 separate batches of questions. Flaws are not only writing problems; they are whatever Gemini consistently called harmful. There are 11:
+A flaw is a checklist feature that Gemini judged harmful to improvement. When the checklist was built, Gemini compared questions on which students improved more and less, and proposed features in separate calls for what helps and what hurts. By default (`--flaws strict`), a feature counts as a flaw when at least 90% of Gemini's claims about it said it hurts, and those claims came from at least 10 separate batches of questions. Flaws are not only writing problems; they are whatever Gemini called harmful. There are 11:
 
 | id | part | name | what it means |
 |---|---|---|---|
@@ -132,9 +141,27 @@ A flaw is a checklist feature that Gemini consistently judged harmful to improve
 | f43 | feedback | Extraneous Conceptual Content in Feedback | the feedback brings in ideas the question does not need |
 | f45 | feedback | Factual or Conceptual Inaccuracy in Item or Feedback | the question or the feedback contains a factual or scientific error |
 
-The list is the same whichever model scores the question, because it comes from the claims made when the checklist was built, not from the scoring. What differs is how a flaw is found in a question. With Gemini, a flaw is present when at least half the calls say so. With Jev, it is present when the mean of Jev's probabilities that it is present is at least 0.7. The two models agree only moderately on which questions have which flaws. Jev almost never reports f45, so with Jev an empty `flaws` column does not mean the question was checked for factual errors.
+`--flaws` chooses a longer list:
 
-The full checklist, with each feature's definition, its weight in the regression and whether it counts as a flaw, is in `models/spacing-exp4/features.csv` (Gemini) and `models/spacing-exp4-jev/features.csv` (Jev).
+- `--flaws majority`: a feature is a flaw when more than half of Gemini's claims about it said it hurts. This adds 6 features to the 11, 17 in all:
+
+  | id | part | name | what it means | claims saying it hurts |
+  |---|---|---|---|---|
+  | f09 | stem | Decontextualized Definitional or Terminological Recall | the question asks for an isolated definition, term or fact, outside any scenario | 85% |
+  | f22 | options | Compound Multi-Part Response Options | each option bundles two or more claims or values to judge together | 71% |
+  | f03 | stem | Extraneous Information in the Stem | the stem holds details or numbers not needed for the answer | 68% |
+  | f02 | stem | Quantitative Calculation Requirement | the question needs a calculation | 63% |
+  | f21 | options | Embedded Definitional Glosses in Response Options | the options pair terms with their definitions | 63% |
+  | f07 | stem | Use of Formal Symbolic Notation | the question uses symbols, codes or formulas | 55% |
+
+  For the 11 default flaws the share is 92% to 100%. Below 90%, Gemini is less consistent, and for f07 its claims are close to an even split.
+- `--flaws all`: a feature is a flaw when at least one of Gemini's claims said it hurts. This is 38 of the 45 features, including some that Gemini more often called helpful, such as a scenario-based stem (f10). Almost every question then has several flaws, about 10 on average in the training data, so a flaw says little on its own.
+
+With the default list, about a fifth of the training questions had no flaws with Gemini and a third with Jev; with `majority`, 3% and 9%; with `all`, none. A longer list adds flaws to questions labelled `low improvement expected` and to the others alike, so it does not explain the label (see [What the results can and cannot tell you](#what-the-results-can-and-cannot-tell-you)).
+
+The lists are the same whichever model scores the question, because they come from the claims made when the checklist was built, not from the scoring. What differs is how a flaw is found in a question. With Gemini, a flaw is present when at least half the calls say so. With Jev, it is present when the mean of Jev's probabilities that it is present is at least 0.7. The two models agree only moderately on which questions have which flaws. Jev almost never reports f45, so with Jev an empty `flaws` column does not mean the question was checked for factual errors.
+
+The full checklist, with each feature's definition, its weight in the regression, the share of Gemini's claims that said it helps (`claimed_good_share`), the number of batches with a claim that it hurts (`bad_batches`) and whether it is a flaw by default, is in `models/spacing-exp4/features.csv` (Gemini) and `models/spacing-exp4-jev/features.csv` (Jev).
 
 ### Choosing Gemini or Jev
 
@@ -153,7 +180,7 @@ Jev ranks questions a little worse on the data it was fitted on and better on th
 
 ### What the results can and cannot tell you
 
-- **The label and the flaws come from different sources and can disagree.** The label comes from the regression fitted on student data, and the flaws from Gemini's judgement. Some flaws go with *more* improvement in the data. With a correct option longer than the others, for example, students improve on the question by learning the cue. So a question can be labelled `improvement expected` and still have flaws.
+- **The label and the flaws come from different sources and can disagree.** The label comes from the regression fitted on student data, and the flaws from Gemini's judgement. Some flaws go with *more* improvement in the data. With a correct option longer than the others, for example, students improve on the question by learning the cue. So a question can be labelled `improvement expected` and still have flaws, and a question labelled `low improvement expected` can have none. Such a question is labelled low mostly because it lacks features that go with improvement in the data, such as a longer correct option (f18), or has features that go with less improvement but that Gemini does not call harmful, such as a scenario-based stem (f10) or elaborated verbal options (f15). A longer flaw list (`--flaws majority` or `all`) leaves fewer questions with no flaws, but it adds flaws to the other questions just as often.
 - **`low improvement expected` means less than most questions, not none.** With Gemini every training prediction is above zero; with Jev a few are slightly below.
 - **The predictions measure improvement on the same question, not understanding.** The training data tested students again on the questions they practised.
 - **Much of the signal is one cue.** A correct option longer than the others (f18) has the largest weight in both regressions. The length of the correct option divided by the average length of the others, measured without any model, correlates with observed learning about as well as either model: 0.26 on the training data and 0.22 on the second dataset.
